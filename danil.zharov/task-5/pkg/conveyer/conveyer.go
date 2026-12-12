@@ -27,6 +27,7 @@ type Conveyer struct {
 	channels map[string]chan string
 	runners  []runnerFunc
 	stopped  chan struct{}
+	shutdown sync.Once
 }
 
 func New(size int) *Conveyer {
@@ -36,6 +37,7 @@ func New(size int) *Conveyer {
 		channels: make(map[string]chan string),
 		runners:  make([]runnerFunc, 0),
 		stopped:  make(chan struct{}),
+		shutdown: sync.Once{},
 	}
 }
 
@@ -72,6 +74,55 @@ func (c *Conveyer) RegisterSeparator(handler separatorFunc, input string, output
 
 	c.runners = append(c.runners, func(ctx context.Context) error {
 		return handler(ctx, inputChannel, outputChannels)
+	})
+}
+
+func (c *Conveyer) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	c.mutex.RLock()
+	runners := append([]runnerFunc(nil), c.runners...)
+	c.mutex.RUnlock()
+
+	var (
+		waitGroup sync.WaitGroup
+		errorOnce sync.Once
+		firstErr  error
+	)
+
+	for _, runner := range runners {
+		waitGroup.Add(1)
+
+		go func() {
+			defer waitGroup.Done()
+
+			if err := runner(runCtx); err != nil {
+				errorOnce.Do(func() {
+					firstErr = err
+
+					cancel()
+				})
+			}
+		}()
+	}
+
+	waitGroup.Wait()
+	c.stop()
+
+	return firstErr
+}
+
+func (c *Conveyer) stop() {
+	c.shutdown.Do(func() {
+		close(c.stopped)
+
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+
+		for _, channel := range c.channels {
+			close(channel)
+		}
 	})
 }
 
