@@ -2,7 +2,16 @@ package conveyer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
+)
+
+const undefinedData = "undefined"
+
+var (
+	ErrChanNotFound    = errors.New("chan not found")
+	ErrConveyerStopped = errors.New("conveyer stopped")
 )
 
 type (
@@ -17,6 +26,7 @@ type Conveyer struct {
 	mutex    sync.RWMutex
 	channels map[string]chan string
 	runners  []runnerFunc
+	stopped  chan struct{}
 }
 
 func New(size int) *Conveyer {
@@ -25,6 +35,7 @@ func New(size int) *Conveyer {
 		mutex:    sync.RWMutex{},
 		channels: make(map[string]chan string),
 		runners:  make([]runnerFunc, 0),
+		stopped:  make(chan struct{}),
 	}
 }
 
@@ -62,6 +73,46 @@ func (c *Conveyer) RegisterSeparator(handler separatorFunc, input string, output
 	c.runners = append(c.runners, func(ctx context.Context) error {
 		return handler(ctx, inputChannel, outputChannels)
 	})
+}
+
+func (c *Conveyer) Send(input, data string) error {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+
+	select {
+	case <-c.stopped:
+		return ErrConveyerStopped
+	default:
+	}
+
+	channel, exists := c.channels[input]
+	if !exists {
+		return fmt.Errorf("%w: %s", ErrChanNotFound, input)
+	}
+
+	select {
+	case <-c.stopped:
+		return ErrConveyerStopped
+	case channel <- data:
+		return nil
+	}
+}
+
+func (c *Conveyer) Recv(output string) (string, error) {
+	c.mutex.RLock()
+	channel, exists := c.channels[output]
+	c.mutex.RUnlock()
+
+	if !exists {
+		return "", fmt.Errorf("%w: %s", ErrChanNotFound, output)
+	}
+
+	data, ok := <-channel
+	if !ok {
+		return undefinedData, nil
+	}
+
+	return data, nil
 }
 
 func (c *Conveyer) obtainChannel(name string) chan string {
